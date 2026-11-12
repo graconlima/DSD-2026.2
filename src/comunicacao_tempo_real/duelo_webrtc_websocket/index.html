@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>Duelo WebRTC (Servidor Próprio)</title>
+  <style>
+    body { font-family: sans-serif; background: #1a1a1a; color: #fff; text-align: center; }
+    canvas { background: #000; border: 2px solid #444; display: block; margin: 10px auto; cursor: crosshair; }
+    .painel { max-width: 600px; margin: 0 auto; background: #2a2a2a; padding: 15px; border-radius: 8px; }
+    input { padding: 8px; border-radius: 4px; border: 1px solid #555; background: #111; color: #fff; margin: 4px; }
+    button { padding: 8px 15px; margin: 4px; cursor: pointer; background: #007bff; color: white; border: none; border-radius: 4px; }
+    button:hover { background: #0056b3; }
+    button:disabled { background: #555; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+
+  <h2>Duelo WebRTC (100% Nativo + Servidor Local)</h2>
+  <p style="font-size: 13px; color: #ccc;">Use <b>W, A, S, D</b> para mover e <b>ESPAÇO</b> (ou <b>Clique</b>) para atirar.</p>
+  
+  <canvas id="arena" width="600" height="400"></canvas>
+
+  <div class="painel">
+    <div id="status">Status: <b>Digite o IP do servidor e o nome da sala</b></div>
+    <hr style="border-color: #444;">
+    <input type="text" id="ipServidor" value="localhost" placeholder="IP do Servidor (ex: 192.168.1.10)">
+    <input type="text" id="nomeSala" value="duelo1" placeholder="Nome da Sala">
+    <button id="btnConectar" onclick="conectarSala()">Entrar na Sala</button>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('arena');
+    const ctx = canvas.getContext('2d');
+    const statusDiv = document.getElementById('status');
+    const inputSala = document.getElementById('nomeSala');
+    const inputIp = document.getElementById('ipServidor');
+
+    let ws = null;
+    let pc = null;
+    let canalDados = null;
+    let souJogador1 = false;
+
+    let eu = { x: 100, y: 200, cor: '#00aaff', pontos: 0 };
+    let oponente = { x: 500, y: 200, cor: '#ff4444', pontos: 0 };
+    let tiros = [];
+    const teclas = {};
+
+    window.addEventListener('keydown', e => {
+      if (document.activeElement === inputSala || document.activeElement === inputIp) return;
+      teclas[e.code] = true;
+      if (e.code === 'Space' || e.code === 'KeyJ') {
+        e.preventDefault();
+        atirar();
+      }
+    });
+    window.addEventListener('keyup', e => teclas[e.code] = false);
+    canvas.addEventListener('mousedown', () => {
+      if (document.activeElement) document.activeElement.blur();
+      atirar();
+    });
+
+    function configurarCanal(canal) {
+      canalDados = canal;
+      canalDados.onopen = () => {
+        if (document.activeElement) document.activeElement.blur();
+        statusDiv.innerHTML = 'Status: <b style="color:#0f0;">CONECTADO P2P! Pode jogar!</b>';
+      };
+      canalDados.onmessage = e => {
+        const msg = JSON.parse(e.data);
+        if (msg.tipo === 'movimento') {
+          oponente.x = msg.x;
+          oponente.y = msg.y;
+        } else if (msg.tipo === 'tiro') {
+          tiros.push({ x: msg.x, y: msg.y, vx: msg.vx, dono: 'oponente' });
+        } else if (msg.tipo === 'acerto') {
+          eu.pontos++;
+        }
+      };
+    }
+
+    function iniciarWebRTC(sala) {
+      pc = new RTCPeerConnection({ iceServers: [] });
+
+      pc.onicecandidate = e => {
+        if (e.candidate) {
+          ws.send(JSON.stringify({ sala, tipo: 'ice', candidate: e.candidate }));
+        }
+      };
+
+      if (souJogador1) {
+        const canal = pc.createDataChannel('jogo', { ordered: false, maxRetransmits: 0 });
+        configurarCanal(canal);
+      } else {
+        pc.ondatachannel = e => configurarCanal(e.channel);
+      }
+    }
+
+    function conectarSala() {
+      const ip = inputIp.value.trim();
+      const sala = inputSala.value.trim();
+      if (!ip || !sala) return alert('Preencha o IP e o nome da sala!');
+
+      document.getElementById('btnConectar').disabled = true;
+      inputSala.disabled = true;
+      inputIp.disabled = true;
+      statusDiv.innerText = 'Conectando ao servidor de sinalização...';
+
+      ws = new WebSocket(`ws://${ip}:8765`);
+
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ tipo: 'entrar', sala }));
+      };
+
+      ws.onerror = () => {
+        statusDiv.innerHTML = '<b style="color:#ff5555;">Erro ao conectar no servidor Python. Verifique se ele está rodando!</b>';
+      };
+
+      ws.onmessage = async (evento) => {
+        const msg = JSON.parse(evento.data);
+
+        if (msg.tipo === 'erro') {
+          statusDiv.innerHTML = `<b style="color:#ff5555;">${msg.msg}</b>`;
+        } 
+        else if (msg.tipo === 'papel') {
+          souJogador1 = (msg.jogador === 1);
+          if (!souJogador1) {
+            eu = { x: 500, y: 200, cor: '#ff4444', pontos: 0 };
+            oponente = { x: 100, y: 200, cor: '#00aaff', pontos: 0 };
+          }
+          iniciarWebRTC(sala);
+          statusDiv.innerText = souJogador1 ? 'Sala criada! Aguardando o 2º jogador...' : 'Conectando ao Jogador 1...';
+        } 
+        else if (msg.tipo === 'pronto' && souJogador1) {
+          const oferta = await pc.createOffer();
+          await pc.setLocalDescription(oferta);
+          ws.send(JSON.stringify({ sala, tipo: 'oferta', sdp: oferta }));
+        } 
+        else if (msg.tipo === 'oferta' && !souJogador1) {
+          await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+          const resposta = await pc.createAnswer();
+          await pc.setLocalDescription(resposta);
+          ws.send(JSON.stringify({ sala, tipo: 'resposta', sdp: resposta }));
+        } 
+        else if (msg.tipo === 'resposta' && souJogador1) {
+          await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        } 
+        else if (msg.tipo === 'ice' && msg.candidate) {
+          await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+        }
+      };
+    }
+
+    function atirar() {
+      if (!canalDados || canalDados.readyState !== 'open') return;
+      const vx = souJogador1 ? 8 : -8;
+      const tiro = { x: eu.x + (souJogador1 ? 25 : -10), y: eu.y + 10, vx: vx, dono: 'eu' };
+      tiros.push(tiro);
+      canalDados.send(JSON.stringify({ tipo: 'tiro', x: tiro.x, y: tiro.y, vx: vx }));
+    }
+
+    function atualizar() {
+      let moveu = false;
+      if (teclas['KeyW'] && eu.y > 0) { eu.y -= 4; moveu = true; }
+      if (teclas['KeyS'] && eu.y < 375) { eu.y += 4; moveu = true; }
+      if (teclas['KeyA'] && eu.x > 0) { eu.x -= 4; moveu = true; }
+      if (teclas['KeyD'] && eu.x < 575) { eu.x += 4; moveu = true; }
+
+      if (moveu && canalDados && canalDados.readyState === 'open') {
+        canalDados.send(JSON.stringify({ tipo: 'movimento', x: eu.x, y: eu.y }));
+      }
+
+      for (let i = tiros.length - 1; i >= 0; i--) {
+        let t = tiros[i];
+        t.x += t.vx;
+
+        if (t.dono === 'oponente' && t.x > eu.x && t.x < eu.x + 25 && t.y > eu.y && t.y < eu.y + 25) {
+          oponente.pontos++;
+          canalDados.send(JSON.stringify({ tipo: 'acerto' }));
+          tiros.splice(i, 1);
+          continue;
+        }
+        if (t.x < 0 || t.x > 600) tiros.splice(i, 1);
+      }
+
+      desenhar();
+      requestAnimationFrame(atualizar);
+    }
+
+    function desenhar() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      ctx.fillStyle = '#fff';
+      ctx.font = '18px sans-serif';
+      ctx.fillText(`Você: ${eu.pontos}  |  Oponente: ${oponente.pontos}`, 200, 30);
+
+      ctx.fillStyle = eu.cor;
+      ctx.fillRect(eu.x, eu.y, 25, 25);
+
+      ctx.fillStyle = oponente.cor;
+      ctx.fillRect(oponente.x, oponente.y, 25, 25);
+
+      ctx.fillStyle = '#ffeb3b';
+      tiros.forEach(t => ctx.fillRect(t.x, t.y, 12, 6));
+    }
+
+    atualizar();
+  </script>
+</body>
+</html>
